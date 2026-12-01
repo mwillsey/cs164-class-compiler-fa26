@@ -221,7 +221,11 @@ let rec compile_exp defns (env : int Symtab.t) (stack_index : int) (exp : expr)
             (stack_base - (8 * (List.length args + 2)))
             f false
         @ ensure_fn (Reg Rax)
-        @ [ Sub (Reg Rax, Imm fn_tag) ]
+        @ [
+            Mov (stack_addr (stack_base - (8 * (List.length args + 2))), Reg Rax);
+            Sub (Reg Rax, Imm fn_tag);
+            Mov (Reg Rax, MemOffset (Reg Rax, Imm 0));
+          ]
         @ [
             Add (Reg Rsp, Imm stack_base);
             ComputedCall (Reg Rax);
@@ -254,12 +258,31 @@ let rec compile_exp defns (env : int Symtab.t) (stack_index : int) (exp : expr)
   | Var var when Symtab.mem var env ->
       [ Mov (Reg Rax, stack_addr (Symtab.find var env)) ]
   | Var x when is_defn defns x ->
-      [ LeaLabel (Reg Rax, function_label x); Or (Reg Rax, Imm fn_tag) ]
+      failwith "TODO top level function case"
+      (* [ LeaLabel (Reg Rax, function_label x); Or (Reg Rax, Imm fn_tag) ] *)
   | Closure f ->
       let defn = get_defn defns f in
       let bound = defn.args @ List.map (fun d -> d.name) defns in
       let fvs = fv bound defn.body in
-      failwith "TODO lets finish closures"
+      let fv_movs =
+        List.mapi
+          (fun i var ->
+            [
+              Mov (Reg Rax, stack_addr (Symtab.find var env));
+              Mov (MemOffset (Reg Rdi, Imm (8 * (i + 1))), Reg Rax);
+            ])
+          fvs
+      in
+      [
+        LeaLabel (Reg Rax, function_label f);
+        Mov (MemOffset (Reg Rdi, Imm 0), Reg Rax);
+      ]
+      @ List.concat fv_movs
+      @ [
+          Mov (Reg Rax, Reg Rdi);
+          Or (Reg Rax, Imm fn_tag);
+          Add (Reg Rdi, Imm (8 * (List.length fvs + 1)));
+        ]
   | Prim2 (prim, a, b) ->
       compile_exp defns env stack_index a false
       @ [ Mov (stack_addr stack_index, Reg Rax) ]
@@ -278,7 +301,25 @@ let compile_defn defns defn : directive list =
     |> List.mapi (fun i arg -> (arg, -8 * (i + 1)))
     |> List.to_seq |> Symtab.of_seq
   in
+  let bound = defn.args @ List.map (fun d -> d.name) defns in
+  let fvs = fv bound defn.body in
+  let fvs_to_stack =
+    [
+      Mov (Reg Rax, stack_addr (-8 * (List.length defn.args + 1)));
+      Sub (Reg Rax, Imm fn_tag);
+      Add (Reg Rax, Imm 8);
+    ]
+    @ List.concat
+        (List.mapi
+           (fun i _var ->
+             [
+               Mov (Reg R8, MemOffset (Reg Rax, Imm (i * 8)));
+               Mov (stack_addr (-8 * (List.length defn.args + 1 + i)), Reg R8);
+             ])
+           fvs)
+  in
   [ Align 8; Label (function_label defn.name) ]
+  @ fvs_to_stack
   @ compile_exp defns ftab (-8 * (List.length defn.args + 1)) defn.body true
   @ [ Ret ]
 

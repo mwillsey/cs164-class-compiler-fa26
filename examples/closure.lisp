@@ -1,4 +1,6 @@
-(define (mk-g y) (lambda (x) (+ x y)))
-(define (f g) (g 2))
-(print (f (mk-g 3)))
+(print 
+  (let ((x 2)) 
+    ((lambda (y) (+ y x)) 3)
+  )
+)
 
