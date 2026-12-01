@@ -167,16 +167,35 @@ let compile_prim2 stack_index = function
         Add (Reg Rdi, Imm 16);
       ]
 
-let rec fv (bound : string list) (exp : expr) : string list =
+let remove xs l = List.filter (fun x -> not (List.mem x xs)) l
+
+(* [fv defns exp] is the list of variables used but not bound in [exp]. It
+   needs [defns] only for the [Closure] case below. *)
+let rec fv defns (exp : expr) : string list =
   match exp with
-  | Var x when not (List.mem x bound) -> [ x ]
-  | If (e1, e2, e3) -> fv bound e1 @ fv bound e2 @ fv bound e3
-  | Do es -> List.concat_map (fv bound) es
-  | Call (f, es) -> fv bound f @ List.concat_map (fv bound) es
-  | Prim1 (_, e) -> fv bound e
-  | Prim2 (_, e1, e2) -> fv bound e1 @ fv bound e2
-  | Let (v, e, body) -> fv bound e @ fv (v :: bound) body
+  | Var x -> [ x ]
+  | If (e1, e2, e3) -> fv defns e1 @ fv defns e2 @ fv defns e3
+  | Do es -> List.concat_map (fv defns) es
+  | Call (f, es) -> fv defns f @ List.concat_map (fv defns) es
+  | Prim1 (_, e) -> fv defns e
+  | Prim2 (_, e1, e2) -> fv defns e1 @ fv defns e2
+  | Let (v, e, body) -> fv defns e @ remove [ v ] (fv defns body)
+  (* After desugaring, a nested lambda is just [Closure f], so its body (and
+     the variables it uses) is hidden behind the name [f]. Building that
+     closure requires copying [f]'s free variables into it, so they must be
+     available here: look up [f]'s definition and treat its free variables
+     as free in [exp] too.
+
+     e.g., in (lambda (y) (lambda (z) (+ x z))), the outer lambda never
+     mentions x after desugaring, but it must capture x to build the inner
+     closure. *)
+  | Closure f -> closure_fvs defns (get_defn defns f)
   | _ -> []
+
+and closure_fvs defns defn =
+  fv defns defn.body
+  |> remove (defn.args @ List.map (fun d -> d.name) defns)
+  |> List.sort_uniq compare
 
 let rec compile_exp defns (env : int Symtab.t) (stack_index : int) (exp : expr)
     (is_tail : bool) : directive list =
@@ -204,9 +223,13 @@ let rec compile_exp defns (env : int Symtab.t) (stack_index : int) (exp : expr)
         in
         compiled_args
         @ compile_exp defns env (stack_index - (8 * List.length args)) f false
-        @ ensure_fn (Reg Rax)
-        @ [ Sub (Reg Rax, Imm fn_tag) ]
-        @ moved_args @ [ ComputedJmp (Reg Rax) ]
+        @ ensure_fn (Reg Rax) @ moved_args
+        @ [
+            Mov (stack_addr (-8 * (List.length args + 1)), Reg Rax);
+            Sub (Reg Rax, Imm fn_tag);
+            Mov (Reg Rax, MemOffset (Reg Rax, Imm 0));
+            ComputedJmp (Reg Rax);
+          ]
       else
         let stack_base = align_stack_index (stack_index + 8) in
         let compiled_args =
@@ -258,12 +281,16 @@ let rec compile_exp defns (env : int Symtab.t) (stack_index : int) (exp : expr)
   | Var var when Symtab.mem var env ->
       [ Mov (Reg Rax, stack_addr (Symtab.find var env)) ]
   | Var x when is_defn defns x ->
-      failwith "TODO top level function case"
-      (* [ LeaLabel (Reg Rax, function_label x); Or (Reg Rax, Imm fn_tag) ] *)
+      (* build a function object on the heap, with no free vars saved *)
+      [
+        LeaLabel (Reg Rax, function_label x);
+        Mov (MemOffset (Reg Rdi, Imm 0), Reg Rax);
+        Mov (Reg Rax, Reg Rdi);
+        Or (Reg Rax, Imm fn_tag);
+        Add (Reg Rdi, Imm 8);
+      ]
   | Closure f ->
-      let defn = get_defn defns f in
-      let bound = defn.args @ List.map (fun d -> d.name) defns in
-      let fvs = fv bound defn.body in
+      let fvs = closure_fvs defns (get_defn defns f) in
       let fv_movs =
         List.mapi
           (fun i var ->
@@ -296,8 +323,7 @@ let rec compile_exp defns (env : int Symtab.t) (stack_index : int) (exp : expr)
   | _ -> raise (Stuck (s_exp_of_expr exp))
 
 let compile_defn defns defn : directive list =
-  let bound = defn.args @ List.map (fun d -> d.name) defns in
-  let fvs = fv bound defn.body in
+  let fvs = closure_fvs defns defn in
   let ftab =
     (* we have to include to fvs in the symtab, since the body will treat them as local vars *)
     defn.args @ fvs
