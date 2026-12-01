@@ -296,13 +296,14 @@ let rec compile_exp defns (env : int Symtab.t) (stack_index : int) (exp : expr)
   | _ -> raise (Stuck (s_exp_of_expr exp))
 
 let compile_defn defns defn : directive list =
+  let bound = defn.args @ List.map (fun d -> d.name) defns in
+  let fvs = fv bound defn.body in
   let ftab =
-    defn.args
+    (* we have to include to fvs in the symtab, since the body will treat them as local vars *)
+    defn.args @ fvs
     |> List.mapi (fun i arg -> (arg, -8 * (i + 1)))
     |> List.to_seq |> Symtab.of_seq
   in
-  let bound = defn.args @ List.map (fun d -> d.name) defns in
-  let fvs = fv bound defn.body in
   let fvs_to_stack =
     [
       Mov (Reg Rax, stack_addr (-8 * (List.length defn.args + 1)));
@@ -320,7 +321,8 @@ let compile_defn defns defn : directive list =
   in
   [ Align 8; Label (function_label defn.name) ]
   @ fvs_to_stack
-  @ compile_exp defns ftab (-8 * (List.length defn.args + 1)) defn.body true
+  (* new stack index should not mess with any of the local variables *)
+  @ compile_exp defns ftab (-8 * (Symtab.cardinal ftab + 1)) defn.body true
   @ [ Ret ]
 
 let compile (program : program) : directive list =
