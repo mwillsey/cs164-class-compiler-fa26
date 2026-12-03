@@ -99,6 +99,7 @@ let rec interp_exp (defns : defn list) (env : environment) (exp : expr) : value
   | _ -> failwith "I can't handle that sexp"
 
 let interp (program : program) : unit =
+  Lint.lint program;
   (* let program = Constant_fold.fold_program program in
   let s_exp_of_defn (d : defn) =
     S_exp.Lst
